@@ -2391,12 +2391,69 @@ export async function combineContextForInjection(
 
 // ─── VCC mergeSessionSummary ─────────────────────────────────────────
 
+/** Write one turn's fresh summary into session_summaries and append it to
+ *  unmerged_fresh_content. Returns false when the fresh-summary hash dedups
+ *  (the row is left untouched). Extracted from mergeSessionSummary so the
+ *  write path is testable against an in-memory DB — mergeSessionSummary
+ *  itself opens the shared production connection. */
+export function writeSessionSummary(
+  db: BetterSqliteDb,
+  sessionPath: string,
+  freshSummary: string,
+  briefTranscriptCap: number = 120,
+): boolean {
+  const freshHash = createHash("md5").update(freshSummary).digest("hex");
+  const row = db.prepare(
+    "SELECT summary, last_fresh_hash, version, merge_count FROM session_summaries WHERE session_path = ?",
+  ).get(sessionPath) as {
+    summary: string;
+    last_fresh_hash: string | null;
+    version: number;
+    merge_count: number;
+  } | undefined;
+
+  if (row && row.last_fresh_hash === freshHash) {
+    log(`mergeSessionSummary: duplicate fresh hash for ${pathBasename(sessionPath)}, skipping`);
+    return false;
+  }
+
+  const existingSummary = row?.summary || "";
+  const merged = vccMergePrevious(existingSummary, freshSummary, { briefTranscriptCap });
+
+  // Upsert — NOT INSERT OR REPLACE. REPLACE deletes the row and resets the
+  // columns not listed to their defaults (NULL), which wiped
+  // unmerged_fresh_content (and last_merged_hash) on every turn before the
+  // append below ran — the accumulated backlog, including any @@CORR marker
+  // the turn-end correction capture had appended, was lost. The ON CONFLICT
+  // update touches only the summary columns, so the backlog accumulates
+  // and last_merged_hash is preserved (merge-logic spec).
+  db.prepare(
+    "INSERT INTO session_summaries " +
+    "(session_path, version, summary, char_count, merge_count, last_fresh_hash, updated_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?) " +
+    "ON CONFLICT(session_path) DO UPDATE SET " +
+    "version = excluded.version, summary = excluded.summary, char_count = excluded.char_count, " +
+    "merge_count = excluded.merge_count, last_fresh_hash = excluded.last_fresh_hash, updated_at = excluded.updated_at",
+  ).run(
+    sessionPath,
+    (row?.version || 0) + 1,
+    merged,
+    merged.length,
+    (row?.merge_count || 0) + 1,
+    freshHash,
+    new Date().toISOString(),
+  );
+
+  // Append freshSummary to unmerged_fresh_content for delta merging
+  sqliteAppendUnmergedFreshContent(db, sessionPath, freshSummary);
+  return true;
+}
+
 export async function mergeSessionSummary(
   sessionPath: string,
   freshSummary: string,
   config: { briefTranscriptCap?: number } = {},
 ): Promise<void> {
-  const freshHash = createHash("md5").update(freshSummary).digest("hex");
   const briefCap = config.briefTranscriptCap ?? 120;
 
   // Guard 1: globalThis flag prevents concurrent merges on same session
@@ -2411,42 +2468,7 @@ export async function mergeSessionSummary(
   try {
     const db = await openCacheDb();
     if (!db) return;
-
-    // Guard 2: hash dedup prevents redundant merges
-    const row = db.prepare(
-      "SELECT summary, last_fresh_hash, version, merge_count, unmerged_fresh_content FROM session_summaries WHERE session_path = ?",
-    ).get(sessionPath) as {
-      summary: string;
-      last_fresh_hash: string | null;
-      version: number;
-      merge_count: number;
-      unmerged_fresh_content: string | null;
-    } | undefined;
-
-    if (row && row.last_fresh_hash === freshHash) {
-      log(`mergeSessionSummary: duplicate fresh hash for ${pathBasename(sessionPath)}, skipping`);
-      return;
-    }
-
-    const existingSummary = row?.summary || "";
-    const merged = vccMergePrevious(existingSummary, freshSummary, { briefTranscriptCap: briefCap });
-
-    db.prepare(
-      "INSERT OR REPLACE INTO session_summaries " +
-      "(session_path, version, summary, char_count, merge_count, last_fresh_hash, updated_at) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ).run(
-      sessionPath,
-      (row?.version || 0) + 1,
-      merged,
-      merged.length,
-      (row?.merge_count || 0) + 1,
-      freshHash,
-      new Date().toISOString(),
-    );
-
-    // Append freshSummary to unmerged_fresh_content for delta merging
-    sqliteAppendUnmergedFreshContent(db, sessionPath, freshSummary);
+    writeSessionSummary(db, sessionPath, freshSummary, briefCap);
   } catch (err) {
     log(`mergeSessionSummary: error for ${pathBasename(sessionPath)}: ${err}`);
   } finally {

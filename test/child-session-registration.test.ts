@@ -286,7 +286,6 @@ describe("the loaded guard against an in-process child session", () => {
 
     // Child leg first: a parent's session_shutdown hands the process flag back, so
     // the child's registration has to happen while the parent still holds it.
-    G.__sessionRecallCorrectionRateLimit__ = {}; // fresh counter: turn 0 is always a save turn
     G.__sessionRecallLastShutdownResult__ = "parent-slot"; // sentinel, asserted below
     await child["session_shutdown"]({ reason: "quit" }, ctx);
     // Same turn, same file shape, child role: no marker row, so nothing it says
@@ -308,7 +307,6 @@ describe("the loaded guard against an in-process child session", () => {
     // assertion above proves nothing.
     vi.mocked(sqliteAppendUnmergedFreshContent).mockReset();
     vi.mocked(mergeSessionSummary).mockReset(); // so the parent's count below is its own
-    G.__sessionRecallCorrectionRateLimit__ = {}; // fresh counter: turn 0 is always a save turn
     await parent["session_shutdown"]({ reason: "quit" }, ctx);
     expect(sqliteAppendUnmergedFreshContent).toHaveBeenCalledTimes(1);
     expect(vi.mocked(mergeSessionSummary)).toHaveBeenCalledTimes(1);

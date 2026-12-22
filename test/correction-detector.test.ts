@@ -3,7 +3,7 @@
 // source: proposal §2, verified 2026-09-02 against hermes src/constants.ts on GitHub main)
 // + the turn-end correction capture (spec turns-schema R8: a user correction fires →
 // exactly one @@CORR marker line; user messages only; subagent sessions excluded; the
-// negative class is checked first; at most one save per 3 turns; flag off → no capture).
+// negative class is checked first; every evaluated turn saves; flag off → no capture).
 //
 // Strict TDD: this file starts RED — the imports of the not-yet-existing exports
 // (detectCorrection / captureTurnEndCorrection from index.js, the D-7 capture-module
@@ -23,8 +23,7 @@
 //     embed?, llmCall?, nowMs? }) -> Promise<{ appended: boolean }> — the turn-end
 //     capture as reached from processLastTurn; summaryAppended=false models the
 //     dedup early-return path (the three-hook guard — the turn's summary append did
-//     not happen, so the marker is never written and the rate-limit counter is
-//     never evaluated).
+//     not happen, so the marker is never written).
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createRequire } from "node:module";
@@ -42,8 +41,7 @@ const NOW = Date.UTC(2026, 8, 3, 12, 34, 56); // 2026-09-03T12:34:56Z — the D-
 const TS = "2026-09-03T12:34:56Z";
 const MARKER_SHAPE = /^@@CORR \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z@@ /; // P1: ISO-8601 UTC, second precision, Z, no fractional seconds
 
-// Unique session file per fixture — the D-5 rate-limit counter is a G.__ map keyed by
-// session file, so no fixture shares a file with another (no cross-test state).
+// Unique session file per fixture, so no fixture shares state with another.
 const P_FIRE = "2026-01-01T00-00-00Z_aa0001.jsonl";
 const P_WEAK = "2026-01-02T00-00-00Z_aa0002.jsonl";
 const P_STRONG = "2026-01-03T00-00-00Z_aa0003.jsonl";
@@ -55,7 +53,7 @@ const P_RL2 = "2026-01-06T00-00-00Z_aa0006.jsonl";
 const P_GUARD = "2026-01-07T00-00-00Z_aa0007.jsonl";
 const P_OFF = "2026-01-08T00-00-00Z_aa0008.jsonl";
 const P_CLOCK = "2026-01-09T00-00-00Z_aa0009.jsonl";
-const P_MULTI = "2026-01-10T00-00-00Z_aa0010.jsonl"; // multi-line fixture (fresh file — the rate-limit counter is per file)
+const P_MULTI = "2026-01-10T00-00-00Z_aa0010.jsonl"; // multi-line fixture (fresh file)
 
 /** The zero-call seams — assert ZERO LLM / ZERO embed at turn-end (D-1). */
 function makeSeams() {
@@ -251,20 +249,28 @@ describe("turn-end correction capture (spec R8 — one @@CORR marker line, zero 
     expect(seams.llmPrompts).toHaveLength(0);
   });
 
-  it("rate limit: at most one save per 3 turns (the counter is per session file)", async () => {
+  it("every evaluated turn saves — no cadence throttle", async () => {
     seedSession(P_RL);
     seedSession(P_RL2);
     const seams = makeSeams();
     await capture(P_RL, userTurn("no, use pwsh"), configFor(), seams);
-    expect(markerLines(P_RL)).toHaveLength(1); // the first save
+    expect(markerLines(P_RL)).toHaveLength(1);
     await capture(P_RL, userTurn("stop, run the tests"), configFor(), seams);
-    expect(markerLines(P_RL)).toHaveLength(1); // evaluated turn 1 since the save → no save
+    expect(markerLines(P_RL)).toHaveLength(2); // consecutive evaluated turns each save
     await capture(P_RL, userTurn("actually, try bash first"), configFor(), seams);
-    expect(markerLines(P_RL)).toHaveLength(1); // evaluated turn 2 since the save → no save
+    expect(markerLines(P_RL)).toHaveLength(3);
     await capture(P_RL, userTurn("don't do that, it's broken"), configFor(), seams);
-    expect(markerLines(P_RL)).toHaveLength(2); // the third evaluated turn since the last save allows the next
-    expect(markerLines(P_RL)).toEqual([`@@CORR ${TS}@@ use pwsh`, `@@CORR ${TS}@@ don't do that, it's broken`]);
-    // a new session file has its own counter — its first turn saves
+    expect(markerLines(P_RL)).toEqual([
+      `@@CORR ${TS}@@ use pwsh`,
+      `@@CORR ${TS}@@ run the tests`,
+      `@@CORR ${TS}@@ try bash first`,
+      `@@CORR ${TS}@@ don't do that, it's broken`,
+    ]);
+    // a non-firing turn between corrections does not block the next save
+    await capture(P_RL, userTurn("thanks, that works"), configFor(), seams);
+    expect(markerLines(P_RL)).toHaveLength(4);
+    await capture(P_RL, userTurn("wrong, use the other one"), configFor(), seams);
+    expect(markerLines(P_RL)).toHaveLength(5);
     await capture(P_RL2, userTurn("no, use bash"), configFor(), seams);
     expect(markerLines(P_RL2)).toEqual([`@@CORR ${TS}@@ use bash`]);
   });
@@ -280,13 +286,13 @@ describe("turn-end correction capture (spec R8 — one @@CORR marker line, zero 
       await capture(P_GUARD, userTurn("no, use pwsh"), configFor(), seams, { summaryAppended: false });
     }
     expect(markerLines(P_GUARD)).toHaveLength(1);
-    // the re-fires did not consume rate-limit allowance either:
+    // the re-fires did not stamp either — every later evaluated turn saves:
     await capture(P_GUARD, userTurn("stop, run the tests"), configFor(), seams, { summaryAppended: true });
-    expect(markerLines(P_GUARD)).toHaveLength(1); // evaluated turn 1 since the save
+    expect(markerLines(P_GUARD)).toHaveLength(2);
     await capture(P_GUARD, userTurn("actually, try bash first"), configFor(), seams, { summaryAppended: true });
-    expect(markerLines(P_GUARD)).toHaveLength(1); // evaluated turn 2
+    expect(markerLines(P_GUARD)).toHaveLength(3);
     await capture(P_GUARD, userTurn("don't do that, it's broken"), configFor(), seams, { summaryAppended: true });
-    expect(markerLines(P_GUARD)).toHaveLength(2); // evaluated turn 3 → the next save is allowed
+    expect(markerLines(P_GUARD)).toHaveLength(4);
   });
 
   it("flag off: no detector runs and no marker line is appended", async () => {
@@ -297,8 +303,7 @@ describe("turn-end correction capture (spec R8 — one @@CORR marker line, zero 
     expect(markerLines(P_OFF)).toEqual([]);
     expect(seams.embedCalls).toHaveLength(0);
     expect(seams.llmPrompts).toHaveLength(0);
-    // the flag-off turn was not evaluated — the counter is untouched, so the next
-    // flag-on turn saves like a first turn
+    // the flag-off turn never ran the detector; the next flag-on turn saves
     await capture(P_OFF, userTurn("don't do that, it's broken"), configFor(), seams);
     expect(markerLines(P_OFF)).toEqual([`@@CORR ${TS}@@ don't do that, it's broken`]);
   });

@@ -144,8 +144,7 @@ export function detectCorrection(text: string): "strong" | "weak" | null {
 // shape, or by its captured process role) never stamp. Zero LLM / zero embed
 // (D-1): the embed / llmCall seams are accepted for seam symmetry and never invoked.
 //
-// Guard order (an early return means the turn was NOT evaluated — the rate-limit
-// counter is untouched):
+// Guard order:
 //   1. summaryAppended === false — the three-hook guard (D-5): the turn's summary
 //      append did not happen (the mergeSessionSummary dedup early-return path), so
 //      no second @@CORR line for an already-stamped turn is ever written and the
@@ -156,10 +155,11 @@ export function detectCorrection(text: string): "strong" | "weak" | null {
 //      before this function ever runs; the third guard below is only the session path
 //      shape in either separator form, for a child whose role this process cannot see.
 //
-// Rate limit (D-5/F8): at most one save per 3 turns. A G.__ map keyed by session
-// file (survives module reloads) counts the evaluated turns per file — the 0th and
-// every 3rd evaluated turn allow a save (turns 1, 4, 7, …), and a new session file
-// starts its own count at 0 (reset on a new session file).
+// No cadence throttle: every evaluated turn whose last user message fires the
+// detector stamps exactly one marker. The one-per-turn bound (last user message
+// only, three-hook guard) is the whole volume control; a one-save-per-3-turns
+// counter was removed because it discarded qualifying corrections based on how
+// many prior evaluated turns had happened, not on anything about the correction.
 
 /** The last user message of the turn, as plain text (string content or text parts). */
 function correctionTurnUserText(lastTurn: any[]): string {
@@ -193,31 +193,18 @@ export async function captureTurnEndCorrection(args: {
   const { db, sessionFile, lastTurn, config } = args;
   // Guard 1 — the three-hook guard: an already-stamped turn is never re-stamped.
   if (args.summaryAppended === false) return { appended: false };
-  // Guard 2 — the kill-switch (D-7): off → no detector, no marker, counter untouched.
+  // Guard 2 — the kill-switch (D-7): off → no detector, no marker.
   if (!config.correctionDetectionEnabled) return { appended: false };
   // Guard 3 — subagent sessions never stamp, by the run-N/session.jsonl path shape
   // (both separator forms). This is the fallback: the caller also refuses a child by
   // its captured process role, which is the authoritative fact (see processLastTurn).
   if (isSubagentSession(sessionFile)) return { appended: false };
 
-  // Rate limit (D-5/F8): evaluated turns since the file's count started, per
-  // file — every evaluated turn (firing or not) consumes one count; the closure
-  // is the single increment site.
-  const counter = G.__sessionRecallCorrectionRateLimit__ || {};
-  const n = counter[sessionFile] ?? 0;
-  const saveAllowed = n % 3 === 0;
-  const recordEvaluated = () => {
-    counter[sessionFile] = n + 1;
-    G.__sessionRecallCorrectionRateLimit__ = counter;
-  };
-
   // User-only keying: the detector runs on the last user message of the turn.
+  // Every evaluated turn that fires stamps — no cadence counter.
   const userText = correctionTurnUserText(lastTurn);
   const fire = detectCorrection(userText);
-  if (!fire || !saveAllowed) {
-    recordEvaluated();
-    return { appended: false };
-  }
+  if (!fire) return { appended: false };
 
   // P1 / D-3 marker shape: the configured format with ${timestamp} = the capture
   // moment (ISO-8601 UTC, second precision, Z, no fractional seconds — the same
@@ -234,7 +221,6 @@ export async function captureTurnEndCorrection(args: {
   const stripped = rawStripped.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
   const markerLine = config.correctionMarkerFormat.replace("${timestamp}", ts) + " " + stripped;
   sqliteAppendUnmergedFreshContent(db, sessionFile, markerLine);
-  recordEvaluated();
   log(`correction-capture: session=${pathBasename(sessionFile)} stamped (${fire})`);
   return { appended: true };
 }

@@ -32,9 +32,6 @@ export interface SessionRecallGlobals {
   // attempt settles, whether it succeeded or failed.
   __sessionRecallCacheDbOpening__: Promise<BetterSqliteDb | null> | undefined;
   __sessionRecallMergeInProgress__: boolean;
-  // correction-recency-injection D-5/F8: per-session-file evaluated-turn counter
-  // for the one-save-per-3-turns capture rate limit (survives module reloads).
-  __sessionRecallCorrectionRateLimit__: Record<string, number>;
 }
 
 // Typed accessor to avoid `globalThis as any` everywhere.

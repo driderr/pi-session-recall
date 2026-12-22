@@ -1613,8 +1613,8 @@ export async function mergeSignalsIntoRowStore(
       // Sweep-before-extract: the @@CORR marker lines are pulled out of the
       // backlog BEFORE the EXTRACT stage (the normal stream's chunks are
       // marker-free). Each swept line, in backlog order, runs ONE
-      // correction-extract call (NO per-run cap — the one-per-3-turns capture
-      // rate limit bounds the count) with the session's swept normal content
+      // correction-extract call (NO per-run cap — the capture's one-per-turn
+      // bound on markers is the volume control) with the session's swept normal content
       // (the most recent mergeChunkChars chars — the D-6 context bound) as
       // context → the EXISTING per-lesson pipeline with corrected_at = the
       // marker's timestamp (the D-2 set/refresh). A line is consumed ONLY on
