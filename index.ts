@@ -227,6 +227,66 @@ export async function captureTurnEndCorrection(args: {
 
 // Last shutdown result tracking — globalThis survives module reloads
 export function getLastShutdownResult() { return G.__sessionRecallLastShutdownResult__ || "Not yet run"; }
+
+// ─── Correction backfill reconstruction ──────────────────────────────────────
+// correction-backfill: rebuild the @@CORR marker lines a session's history
+// SHOULD have produced at turn end, for the one-shot backfill vehicle. Pure
+// and message-level: the caller supplies the session's raw JSONL entries and
+// decides scope (subagent exclusion, known-row gate, cutoff). Pairing
+// mirrors getLastTurn: each assistant reply is paired with the LAST user
+// message before it; a trailing user message with no reply is evaluated too
+// (the session_shutdown fallback). The marker timestamp is the user
+// message's own entry timestamp (second precision, Z) — the correction's
+// real time, not the backfill run's — so corrected_at lands in the right
+// recency window. Text handling mirrors captureTurnEndCorrection exactly:
+// weak fires strip one leading token, everything is whitespace-flattened.
+export interface CorrectionMarkerCandidate {
+  timestamp: string; // normalized ISO-8601 UTC, second precision, Z
+  text: string; // opener-stripped (weak) / verbatim (strong), flattened
+  markerLine: string; // markerFormat with ${timestamp} substituted + " " + text
+}
+
+export function correctionMarkersFromSessionEntries(
+  entries: any[],
+  markerFormat: string,
+  cutoffMs?: number,
+): CorrectionMarkerCandidate[] {
+  const msgs: Array<{ ts: string; role: string; text: string }> = [];
+  for (const e of entries ?? []) {
+    const m = e && e.type === "message" && e.message ? e.message : e && e.role ? e : null;
+    if (!m || typeof m.role !== "string") continue;
+    const c = m.content;
+    const text = typeof c === "string"
+      ? c
+      : Array.isArray(c)
+        ? c.filter((p: any) => p && p.type === "text" && typeof p.text === "string").map((p: any) => p.text).join(" ")
+        : "";
+    msgs.push({ ts: typeof e.timestamp === "string" ? e.timestamp : "", role: m.role, text });
+  }
+  const out: CorrectionMarkerCandidate[] = [];
+  let lastUser: { ts: string; text: string } | null = null;
+  const evaluate = (u: { ts: string; text: string }) => {
+    const t = Date.parse(u.ts);
+    if (!Number.isFinite(t)) return;
+    if (cutoffMs !== undefined && t <= cutoffMs) return;
+    const fire = detectCorrection(u.text);
+    if (!fire) return;
+    const timestamp = new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const rawStripped = fire === "weak" ? u.text.replace(/^\S+[,\s]+/, "") : u.text;
+    const text = rawStripped.replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
+    out.push({
+      timestamp,
+      text,
+      markerLine: markerFormat.replace("${timestamp}", timestamp) + " " + text,
+    });
+  };
+  for (const m of msgs) {
+    if (m.role === "user") lastUser = m;
+    else if (m.role === "assistant" && lastUser) { evaluate(lastUser); lastUser = null; }
+  }
+  if (lastUser) evaluate(lastUser);
+  return out;
+}
 function setLastShutdownResult(result: string) { G.__sessionRecallLastShutdownResult__ = result; }
 
 // ─── /recall-flush — user-invoked full drain of the unmerged backlog ─────────

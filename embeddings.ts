@@ -265,8 +265,33 @@ export async function probeEmbedServerUp(port: number): Promise<boolean> {
 }
 // ─── Lifecycle (design §3.2 + §4 — single emitter of LTROW-SRV) ──────────────
 
+// ─── Concurrent-caller guard (2026-12-30 spawn race) ─────────────────────────
+// Every session-start fold calls ensureEmbedServer. When several folds run at
+// once against an empty port, each probes ECONNREFUSED and each spawns its own
+// detached server — the 2026-12-30 incident left three on port 5002 (the
+// extension never kills, so all three survived). One in-flight promise per
+// port: later callers await the first caller's result instead of spawning
+// again. The entry is removed when the run settles, so a later call re-probes
+// (and can re-spawn after the server died) — pinned by scenario (10). The
+// guard is per-process (the incident's three spawns came from one Pi process)
+// and first-wins: a later caller on the same port inherits the first caller's
+// config/io for the shared run.
+const inFlightEnsures = new Map<number, Promise<EmbedServerStatus>>();
+
 export async function ensureEmbedServer(config: SessionRecallConfig, io: EmbedServerIo = {}): Promise<EmbedServerStatus> {
   const port = config.embedServerPort;
+  const existing = inFlightEnsures.get(port);
+  if (existing) return existing;
+  const run = runEnsureEmbedServer(config, io, port);
+  inFlightEnsures.set(port, run);
+  try {
+    return await run;
+  } finally {
+    inFlightEnsures.delete(port);
+  }
+}
+
+async function runEnsureEmbedServer(config: SessionRecallConfig, io: EmbedServerIo, port: number): Promise<EmbedServerStatus> {
   const sleep = io.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = io.now ?? Date.now;
 

@@ -1,4 +1,4 @@
-// ensureEmbedServer lifecycle (rowstore-embeddings design §8.2) — the eight pinned scenarios.
+// ensureEmbedServer lifecycle (rowstore-embeddings design §8.2) — the ten pinned scenarios.
 // NO fs/os mocks: exe/model existence is exercised against real temp files (mkdtempSync).
 // HTTP side = real localhost: in-process node:http on an ephemeral port — raw fetch is not
 // aliased anywhere in this repo. Spawn side = mocked via EmbedServerIo.spawn (records argv).
@@ -68,7 +68,7 @@ function readyModelsBody(): string {
   return JSON.stringify({ data: [{ id: EMBED_MODEL_ID }] });
 }
 
-describe("ensureEmbedServer (rowstore-embeddings design §8.2 — eight pinned scenarios)", () => {
+describe("ensureEmbedServer (rowstore-embeddings design §8.2 — ten pinned scenarios)", () => {
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), "sr-embed-server-"));
     writeFileSync(join(tmpDir, "llama-server.exe"), "dummy exe");
@@ -247,5 +247,55 @@ describe("ensureEmbedServer (rowstore-embeddings design §8.2 — eight pinned s
     await startFakeModelsServer(port, readyModelsBody());
     const status = await ensureEmbedServer(makeConfig({ embedServerPort: port }), { spawn: vi.fn() });
     expect(status.port).toBe(port); // the returned status echoes the configured port
+  });
+
+  it("(9) concurrent callers on a refused port → ONE spawn; both callers share the in-flight result (2026-12-30 spawn race)", async () => {
+    const port = await getFreePort(); // released — both probes get ECONNREFUSED
+    let spawnedChild: FakeChild | null = null;
+    const spawnStub = vi.fn((exe: string, args: string[]) => {
+      const child = makeFakeChild();
+      spawnedChild = child;
+      // Fake server starts ~1.5s after "spawn" (simulating the 146MB model load).
+      loadTimer = setTimeout(() => { void startFakeModelsServer(port, readyModelsBody()); }, 1500);
+      return child;
+    });
+    const config = makeConfig({ embedServerPort: port, embedServerReadyTimeoutMs: 30000 });
+    const io: EmbedServerIo = { spawn: spawnStub };
+
+    const [first, second] = await Promise.all([
+      ensureEmbedServer(config, io),
+      ensureEmbedServer(config, io),
+    ]);
+
+    expect(spawnStub).toHaveBeenCalledTimes(1); // the guard: one spawn, not one per caller
+    expect(first).toEqual({ status: "ready", source: "spawn", port, pid: spawnedChild!.pid });
+    expect(second).toEqual(first); // both callers share the in-flight result
+    const spawnedLines = messages.filter((m) => m.startsWith(`LTROW-SRV SPAWNED port=${port}`));
+    expect(spawnedLines).toHaveLength(1); // single-emitter rule: exactly one SPAWNED line
+    for (const c of children) expect(c.kill).not.toHaveBeenCalled();
+  });
+
+  it("(10) sequential callers after settle → the second call re-probes (delete-on-settle), zero extra spawns", async () => {
+    const port = await getFreePort();
+    let spawnedChild: FakeChild | null = null;
+    const spawnStub = vi.fn((exe: string, args: string[]) => {
+      const child = makeFakeChild();
+      spawnedChild = child;
+      loadTimer = setTimeout(() => { void startFakeModelsServer(port, readyModelsBody()); }, 1500);
+      return child;
+    });
+    const config = makeConfig({ embedServerPort: port, embedServerReadyTimeoutMs: 30000 });
+    const io: EmbedServerIo = { spawn: spawnStub };
+
+    const first = await ensureEmbedServer(config, io);
+    expect(first).toEqual({ status: "ready", source: "spawn", port, pid: spawnedChild!.pid });
+
+    // The first run has settled and deleted its map entry: the second caller
+    // must probe fresh (the fake server is still up) instead of re-spawning.
+    const second = await ensureEmbedServer(config, io);
+    expect(second).toEqual({ status: "ready", source: "probe", port });
+    expect(spawnStub).toHaveBeenCalledTimes(1); // delete-on-settle: no second spawn
+    expect(messages.filter((m) => m.startsWith(`LTROW-SRV SPAWNED port=${port}`))).toHaveLength(1);
+    for (const c of children) expect(c.kill).not.toHaveBeenCalled();
   });
 });
